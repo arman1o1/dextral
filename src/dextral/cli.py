@@ -167,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("goal", help="Natural-language goal for the agent.")
     run_p.add_argument("--workspace", default="./dextral_workspace", help="Workspace directory.")
     run_p.add_argument(
-        "--model", default="gpt-4o-mini", help="Model name for OpenAI-compatible API."
+        "--model", default="gpt-6.2-sol", help="Model name for OpenAI-compatible API."
     )
     run_p.add_argument(
         "--base-url",
@@ -195,7 +195,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume_p = sub.add_parser("resume", help="Resume an interrupted run from a JSONL ledger.")
     resume_p.add_argument("ledger", help="Path to .dextral/ledger.jsonl")
     resume_p.add_argument("--workspace", default="./dextral_workspace", help="Workspace directory.")
-    resume_p.add_argument("--model", default="gpt-4o-mini", help="Model name.")
+    resume_p.add_argument("--model", default="gpt-6.2-sol", help="Model name.")
     resume_p.add_argument(
         "--base-url",
         default=os.environ.get("DEXTRAL_BASE_URL", "https://api.openai.com/v1"),

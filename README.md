@@ -43,9 +43,9 @@ dextral replay ./demo_ws/.dextral/ledger.jsonl --workspace ./replay_ws
 Works with OpenAI, Ollama, vLLM, OpenRouter, DeepSeek, or Groq:
 
 ```bash
-# OpenAI
+# OpenAI (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6-sol, gpt-6-luna)
 export OPENAI_API_KEY="sk-..."
-dextral run "Write a Python script that benchmarks quicksort vs mergesort" --workspace ./bench_ws --model gpt-4o-mini
+dextral run "Write a Python script that benchmarks quicksort vs mergesort" --workspace ./bench_ws --model gpt-6.2-sol
 
 # Local Ollama
 dextral run "Inspect this repo and write unit tests" \
@@ -60,7 +60,7 @@ dextral run "Inspect this repo and write unit tests" \
 Every step is atomically checkpointed to `.dextral/ledger.jsonl`:
 
 ```bash
-dextral resume ./bench_ws/.dextral/ledger.jsonl --workspace ./bench_ws --model gpt-4o-mini
+dextral resume ./bench_ws/.dextral/ledger.jsonl --workspace ./bench_ws --model gpt-6.2-sol
 ```
 
 ## Python API
@@ -74,7 +74,7 @@ from dextral import (
 )
 
 provider = OpenAICompatibleProvider(
-    model="gpt-4o-mini",
+    model="gpt-6.2-astra",
     base_url="https://api.openai.com/v1",
 )
 sandbox = WorkspaceSandbox("./my_workspace", approval_mode="ask")

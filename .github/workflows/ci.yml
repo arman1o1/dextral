@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv & Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Lint and format check
+        run: |
+          uv run --no-sync ruff check src tests
+          uv run --no-sync ruff format --check src tests
+
+      - name: Type check
+        run: uv run --no-sync mypy src
+
+      - name: Run unit and integration tests
+        run: uv run --no-sync pytest -v
+
+      - name: CLI offline smoke test
+        run: |
+          uv run --no-sync dextral run "CI smoke test" --workspace ./ci_smoke_ws --demo
+          uv run --no-sync dextral inspect ./ci_smoke_ws/.dextral/ledger.jsonl --json
+          uv run --no-sync dextral replay ./ci_smoke_ws/.dextral/ledger.jsonl --workspace ./ci_replay_ws

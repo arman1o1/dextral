@@ -38,18 +38,34 @@ dextral inspect ./demo_ws/.dextral/ledger.jsonl
 dextral replay ./demo_ws/.dextral/ledger.jsonl --workspace ./replay_ws
 ```
 
-### Run Against Any OpenAI-Compatible Endpoint
+### Configure & Run with Gemini, OpenAI, or Claude
 
-Works with OpenAI, Ollama, vLLM, OpenRouter, DeepSeek, or Groq:
+`dextral` includes zero-dependency native adapters for **Gemini (4 series)**, **OpenAI (GPT 6.2 series)**, and **Claude (5.5 series)**, plus any OpenAI-compatible endpoint (Ollama, vLLM, OpenRouter, DeepSeek, Groq):
 
 ```bash
-# OpenAI (e.g. gpt-6.2-sol, gpt-6.2-astra, gpt-6-sol, gpt-6-luna)
-export OPENAI_API_KEY="sk-..."
-dextral run "Write a Python script that benchmarks quicksort vs mergesort" --workspace ./bench_ws --model gpt-6.2-sol
+# Inspect built-in providers and supported model series
+dextral config providers
 
-# Local Ollama
+# Save provider defaults in ~/.dextral/config.json (or pass --api-key-env / --api-key)
+dextral config set --provider gemini --model gemini-4-neon --default
+dextral config show
+
+# Run with Gemini 4 series (uses GEMINI_API_KEY or GOOGLE_API_KEY)
+export GEMINI_API_KEY="AIza..."
+dextral run "Inspect this repo and write unit tests" --workspace ./repo_ws --provider gemini --model gemini-4-neon
+
+# Run with OpenAI GPT 6.2 series (uses OPENAI_API_KEY)
+export OPENAI_API_KEY="sk-..."
+dextral run "Write a Python script that benchmarks quicksort vs mergesort" --workspace ./bench_ws --provider openai --model gpt-6.2-sol
+
+# Run with Claude 5.5 series (uses ANTHROPIC_API_KEY, prompt caching enabled)
+export ANTHROPIC_API_KEY="sk-ant-..."
+dextral run "Refactor module and verify tests" --workspace ./claude_ws --provider claude --model claude-sonnet-5-5
+
+# Local Ollama (OpenAI-compatible)
 dextral run "Inspect this repo and write unit tests" \
   --workspace ./repo_ws \
+  --provider openai \
   --base-url http://localhost:11434/v1 \
   --model qwen2.5-coder:14b \
   --approval-mode ask
@@ -57,11 +73,60 @@ dextral run "Inspect this repo and write unit tests" \
 
 ### Resume an Interrupted Run
 
-Every step is atomically checkpointed to `.dextral/ledger.jsonl`:
+Every step is atomically checkpointed to `.dextral/ledger.jsonl` (also supports `--provider` and `--config`):
 
 ```bash
-dextral resume ./bench_ws/.dextral/ledger.jsonl --workspace ./bench_ws --model gpt-6.2-sol
+dextral resume ./bench_ws/.dextral/ledger.jsonl --workspace ./bench_ws --provider openai --model gpt-6.2-sol
 ```
+
+## Providers & Configuration
+
+`dextral` supports three built-in providers out of the box using only Python's standard library:
+
+| Provider | CLI `--provider` | Supported Models | Default API Key Env | Default Endpoint |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gemini (4 series)** | `gemini` | `gemini-4-neon` (default), `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-4-argon` | `GEMINI_API_KEY` (fallback: `GOOGLE_API_KEY`) | `https://generativelanguage.googleapis.com` (`/v1beta/models/<model>:generateContent`) |
+| **OpenAI (GPT 6.2 series)** | `openai` | `gpt-6.2-sol` (default), `gpt-6.2-astra` | `OPENAI_API_KEY` | `https://api.openai.com/v1` (`/chat/completions`) |
+| **Claude (5.5 series)** | `claude` (or `anthropic`) | `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-haiku-5-5` | `ANTHROPIC_API_KEY` | `https://api.anthropic.com` (`/v1/messages`) |
+
+### Configuration File (`~/.dextral/config.json`)
+
+Manage per-provider defaults and API settings via the `dextral config` CLI or by editing `~/.dextral/config.json` (override path with `--config` or `DEXTRAL_CONFIG`):
+
+```bash
+# List built-in providers and model series
+dextral config providers
+
+# Configure a provider and set it as default
+dextral config set --provider gemini --model gemini-4-neon --api-key-env GEMINI_API_KEY --default
+
+# Inspect active settings (stored API keys are masked)
+dextral config show
+```
+
+Example `~/.dextral/config.json`:
+
+```json
+{
+  "default_provider": "gemini",
+  "providers": {
+    "gemini": {
+      "model": "gemini-4-neon",
+      "api_key_env": "GEMINI_API_KEY"
+    },
+    "openai": {
+      "model": "gpt-6.2-sol",
+      "base_url": "https://api.openai.com/v1"
+    },
+    "claude": {
+      "model": "claude-sonnet-5-5",
+      "api_key_env": "ANTHROPIC_API_KEY"
+    }
+  }
+}
+```
+
+**Resolution precedence:** CLI flags (`--provider`, `--model`, `--base-url`, `--api-key-env`) > environment variables (`DEXTRAL_PROVIDER`, `DEXTRAL_MODEL`, `DEXTRAL_BASE_URL`, provider key env) > config file > built-in provider defaults. When `--provider` is omitted, `dextral` also infers the provider from model prefixes (`gemini*`, `gpt-*`, `claude*`).
 
 ## Python API
 
@@ -69,14 +134,17 @@ dextral resume ./bench_ws/.dextral/ledger.jsonl --workspace ./bench_ws --model g
 from dextral import (
     Agent,
     AgentConfig,
+    AnthropicProvider,
+    GeminiProvider,
     OpenAICompatibleProvider,
     WorkspaceSandbox,
+    create_provider,
 )
 
-provider = OpenAICompatibleProvider(
-    model="gpt-6.2-astra",
-    base_url="https://api.openai.com/v1",
-)
+# Instantiate directly or via create_provider("gemini" | "openai" | "claude")
+provider = create_provider("gemini", model="gemini-4-neon")
+# Or: OpenAICompatibleProvider(model="gpt-6.2-astra")
+# Or: AnthropicProvider(model="claude-sonnet-5-5")
 sandbox = WorkspaceSandbox("./my_workspace", approval_mode="ask")
 
 agent = Agent(
@@ -100,15 +168,16 @@ print("Mean prefix reuse:", f"{result.cache_report.mean_hit_ratio:.1%}")
 
 ```text
 src/dextral/
+├── config.py      # User API config (~/.dextral/config.json) & provider resolution
 ├── events.py      # Immutable append-only EventStream, canonical JSON, JSONL checkpointing & forking
 ├── cache.py       # PrefixCacheMonitor tracking exact LCP hit ratio & cache-break alerts
 ├── compactor.py   # Restorable filesystem-as-context offloading to .dextral/offload/
 ├── planner.py     # todo.md parser, renderer, and tail attention-recitation engine
 ├── masking.py     # Phase-based ToolStateMachine ("Mask, Don't Remove")
 ├── sandbox.py     # Path-jailed WorkspaceSandbox (file_*, shell_exec, web_fetch, plan_update)
-├── providers.py   # OpenAICompatibleProvider (stdlib), ScriptedProvider, ReplayProvider
+├── providers.py   # OpenAICompatibleProvider, GeminiProvider, AnthropicProvider, Scripted/Replay
 ├── agent.py       # Core Agent loop tying all 6 context-engineering pillars together
-└── cli.py         # CLI entrypoints: run, resume, replay, inspect
+└── cli.py         # CLI entrypoints: run, resume, replay, inspect, config
 ```
 
 ### Workspace Security

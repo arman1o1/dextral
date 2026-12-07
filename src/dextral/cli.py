@@ -4,23 +4,33 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from dextral.agent import DEFAULT_SYSTEM_PROMPT, Agent, AgentConfig
 from dextral.cache import PrefixCacheMonitor
+from dextral.config import (
+    DextralConfig,
+    ProviderConfig,
+    get_config_path,
+    load_config,
+    mask_secret,
+    resolve_provider_settings,
+    save_config,
+)
 from dextral.events import EventStream, EventType
 from dextral.masking import AgentPhase, ToolStateMachine
 from dextral.planner import TodoPlanner
 from dextral.providers import (
+    SUPPORTED_PROVIDERS,
     LLMProvider,
-    OpenAICompatibleProvider,
     ProviderResponse,
     ReplayProvider,
     ScriptedProvider,
     ToolCall,
+    create_provider,
+    normalize_provider_name,
 )
 from dextral.sandbox import WorkspaceSandbox, build_default_registry
 
@@ -167,17 +177,30 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("goal", help="Natural-language goal for the agent.")
     run_p.add_argument("--workspace", default="./dextral_workspace", help="Workspace directory.")
     run_p.add_argument(
-        "--model", default="gpt-6.2-sol", help="Model name for OpenAI-compatible API."
+        "--provider",
+        choices=["openai", "gemini", "claude", "anthropic"],
+        default=None,
+        help="LLM provider ('openai', 'gemini', or 'claude').",
+    )
+    run_p.add_argument(
+        "--model",
+        default=None,
+        help="Model name (defaults to configured or provider default model).",
     )
     run_p.add_argument(
         "--base-url",
-        default=os.environ.get("DEXTRAL_BASE_URL", "https://api.openai.com/v1"),
-        help="OpenAI-compatible API base URL.",
+        default=None,
+        help="Provider API base URL override.",
     )
     run_p.add_argument(
         "--api-key-env",
-        default="OPENAI_API_KEY",
+        default=None,
         help="Environment variable holding the API key.",
+    )
+    run_p.add_argument(
+        "--config",
+        default=None,
+        help="Path to dextral JSON config file (defaults to ~/.dextral/config.json).",
     )
     run_p.add_argument("--max-steps", type=int, default=30, help="Maximum agent steps.")
     run_p.add_argument(
@@ -195,13 +218,24 @@ def build_parser() -> argparse.ArgumentParser:
     resume_p = sub.add_parser("resume", help="Resume an interrupted run from a JSONL ledger.")
     resume_p.add_argument("ledger", help="Path to .dextral/ledger.jsonl")
     resume_p.add_argument("--workspace", default="./dextral_workspace", help="Workspace directory.")
-    resume_p.add_argument("--model", default="gpt-6.2-sol", help="Model name.")
+    resume_p.add_argument(
+        "--provider",
+        choices=["openai", "gemini", "claude", "anthropic"],
+        default=None,
+        help="LLM provider ('openai', 'gemini', or 'claude').",
+    )
+    resume_p.add_argument("--model", default=None, help="Model name override.")
     resume_p.add_argument(
         "--base-url",
-        default=os.environ.get("DEXTRAL_BASE_URL", "https://api.openai.com/v1"),
-        help="OpenAI-compatible API base URL.",
+        default=None,
+        help="Provider API base URL override.",
     )
-    resume_p.add_argument("--api-key-env", default="OPENAI_API_KEY")
+    resume_p.add_argument("--api-key-env", default=None)
+    resume_p.add_argument(
+        "--config",
+        default=None,
+        help="Path to dextral JSON config file (defaults to ~/.dextral/config.json).",
+    )
     resume_p.add_argument("--max-steps", type=int, default=30)
     resume_p.add_argument(
         "--approval-mode",
@@ -218,6 +252,47 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("ledger", help="Path to a recorded JSONL ledger.")
     inspect_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
+    config_p = sub.add_parser("config", help="Configure LLM providers and API settings.")
+    config_sub = config_p.add_subparsers(dest="config_command", required=True)
+
+    cfg_show = config_sub.add_parser("show", help="Show saved and resolved provider settings.")
+    cfg_show.add_argument("--config", default=None, help="Path to dextral JSON config file.")
+    cfg_show.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    cfg_set = config_sub.add_parser("set", help="Set provider model, base URL, or API key.")
+    cfg_set.add_argument(
+        "--provider",
+        required=True,
+        choices=["openai", "gemini", "claude", "anthropic"],
+        help="Provider to configure.",
+    )
+    cfg_set.add_argument("--model", default=None, help="Default model for this provider.")
+    cfg_set.add_argument("--base-url", default=None, help="Custom base URL for this provider.")
+    cfg_set.add_argument(
+        "--api-key-env",
+        default=None,
+        help="Environment variable name holding this provider's API key.",
+    )
+    cfg_set.add_argument(
+        "--api-key",
+        default=None,
+        help="Store an explicit API key in the config file.",
+    )
+    cfg_set.add_argument(
+        "--default",
+        action="store_true",
+        dest="make_default",
+        help="Set this provider as the default_provider.",
+    )
+    cfg_set.add_argument("--config", default=None, help="Path to dextral JSON config file.")
+
+    cfg_providers = config_sub.add_parser(
+        "providers", help="List supported providers and model series."
+    )
+    cfg_providers.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit JSON output."
+    )
+
     return parser
 
 
@@ -233,11 +308,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.demo:
             provider = _build_demo_provider(args.goal)
         else:
-            api_key = os.environ.get(args.api_key_env, "")
-            provider = OpenAICompatibleProvider(
+            cfg = load_config(args.config)
+            resolved = resolve_provider_settings(
+                provider=args.provider,
                 model=args.model,
-                api_key=api_key,
                 base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                config=cfg,
+            )
+            provider = create_provider(
+                resolved.provider,
+                model=resolved.model,
+                api_key=resolved.api_key,
+                base_url=resolved.base_url,
             )
         sandbox = WorkspaceSandbox(
             args.workspace,
@@ -262,11 +345,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.completed else 1
 
     if args.command == "resume":
-        api_key = os.environ.get(args.api_key_env, "")
-        provider = OpenAICompatibleProvider(
+        cfg = load_config(args.config)
+        resolved = resolve_provider_settings(
+            provider=args.provider,
             model=args.model,
-            api_key=api_key,
             base_url=args.base_url,
+            api_key_env=args.api_key_env,
+            config=cfg,
+        )
+        provider = create_provider(
+            resolved.provider,
+            model=resolved.model,
+            api_key=resolved.api_key,
+            base_url=resolved.base_url,
         )
         sandbox = WorkspaceSandbox(
             args.workspace,
@@ -309,6 +400,98 @@ def main(argv: Sequence[str] | None = None) -> int:
             for key, value in summary.items():
                 print(f"{key}: {value}")
         return 0
+
+    if args.command == "config":
+        if args.config_command == "providers":
+            providers_payload = {
+                name: {
+                    "default_model": spec.default_model,
+                    "models": list(spec.models),
+                    "default_base_url": spec.default_base_url,
+                    "api_key_env": spec.api_key_env,
+                    "fallback_api_key_envs": list(spec.fallback_api_key_envs),
+                }
+                for name, spec in SUPPORTED_PROVIDERS.items()
+            }
+            if args.as_json:
+                print(json.dumps(providers_payload, indent=2))
+            else:
+                for name, info in providers_payload.items():
+                    models_list = ", ".join(str(m) for m in info["models"])
+                    print(
+                        f"{name}: default={info['default_model']} "
+                        f"models=[{models_list}] "
+                        f"env={info['api_key_env']} "
+                        f"base_url={info['default_base_url']}"
+                    )
+            return 0
+
+        if args.config_command == "show":
+            cfg_path = get_config_path(args.config)
+            cfg = load_config(cfg_path)
+            resolved = resolve_provider_settings(config=cfg)
+            masked_providers: dict[str, dict[str, str]] = {}
+            for name, pcfg in sorted(cfg.providers.items()):
+                entry: dict[str, str] = {}
+                if pcfg.model is not None:
+                    entry["model"] = pcfg.model
+                if pcfg.base_url is not None:
+                    entry["base_url"] = pcfg.base_url
+                if pcfg.api_key_env is not None:
+                    entry["api_key_env"] = pcfg.api_key_env
+                if pcfg.api_key is not None:
+                    entry["api_key"] = mask_secret(pcfg.api_key)
+                masked_providers[name] = entry
+
+            show_payload = {
+                "config_path": str(cfg_path),
+                "exists": cfg_path.exists(),
+                "default_provider": cfg.default_provider,
+                "providers": masked_providers,
+                "active": {
+                    "provider": resolved.provider,
+                    "model": resolved.model,
+                    "base_url": resolved.base_url,
+                    "api_key_env": resolved.api_key_env,
+                    "api_key": mask_secret(resolved.api_key),
+                    "api_key_source": resolved.api_key_source,
+                },
+            }
+            if args.as_json:
+                print(json.dumps(show_payload, indent=2))
+            else:
+                print(f"config_path: {cfg_path} (exists={cfg_path.exists()})")
+                print(f"default_provider: {cfg.default_provider}")
+                print(
+                    f"active: provider={resolved.provider} model={resolved.model} "
+                    f"base_url={resolved.base_url} api_key_source={resolved.api_key_source}"
+                )
+                for name, entry in masked_providers.items():
+                    print(f"provider[{name}]: {json.dumps(entry, sort_keys=True)}")
+            return 0
+
+        if args.config_command == "set":
+            cfg_path = get_config_path(args.config)
+            cfg = load_config(cfg_path)
+            canonical = normalize_provider_name(args.provider)
+            existing = cfg.providers.get(canonical, ProviderConfig())
+            updated_provider = ProviderConfig(
+                model=args.model if args.model is not None else existing.model,
+                base_url=args.base_url if args.base_url is not None else existing.base_url,
+                api_key_env=(
+                    args.api_key_env if args.api_key_env is not None else existing.api_key_env
+                ),
+                api_key=args.api_key if args.api_key is not None else existing.api_key,
+            )
+            new_providers = dict(cfg.providers)
+            new_providers[canonical] = updated_provider
+            new_default = canonical if args.make_default else cfg.default_provider
+            saved_path = save_config(
+                DextralConfig(default_provider=new_default, providers=new_providers),
+                cfg_path,
+            )
+            print(f"Updated provider '{canonical}' in {saved_path} (default={new_default}).")
+            return 0
 
     return 2
 
